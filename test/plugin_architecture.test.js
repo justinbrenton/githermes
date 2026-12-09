@@ -36,7 +36,7 @@ test('Paginated REST walks are capped and newest-first for comments', () => {
 
 test('Issue #34: polling is tiered, focus-aware and paused with the pane', () => {
   assert.equal((source.match(/refetchIntervalInBackground/g) || []).length, 0)
-  assert.equal((source.match(/refetchOnWindowFocus: true/g) || []).length, 8)
+  assert.equal((source.match(/refetchOnWindowFocus: true/g) || []).length, 15)
   assert.ok(source.includes("refetchInterval: q => livePollInterval(headerQ.data, { kind: 'checks', checks: q.state.data })"))
   assert.equal((source.match(/livePollInterval\(headerQ\.data, \{ kind: 'slow' \}\)/g) || []).length, 2)
   // The pane can be registered as a workspace tile (openWorkspace) or the plain
@@ -377,6 +377,15 @@ test('Merged transcript PRs unlink: session falls back until the next PR', () =>
 test('Session queries re-poll so opened/merged PRs surface without refocus', () => {
   const hook = source.slice(source.indexOf('function useSessionGit'), source.indexOf('function StateDot'))
   assert.equal((hook.match(/refetchInterval: MEDIUM_POLL_MS/g) || []).length, 3)
+})
+
+test('Inbox and All Issues sections auto-refresh (no stale views)', () => {
+  const shell = source.slice(source.indexOf('function useInboxSearch'), source.indexOf('function PrListRow'))
+  // GraphQL-backed inbox sections poll slowly; gh-search sections at medium cadence.
+  assert.equal((shell.match(/refetchInterval: SLOW_POLL_MS/g) || []).length, 6, 'six sectioned-view queries need slow polling')
+  assert.equal((shell.match(/refetchInterval: MEDIUM_POLL_MS/g) || []).length, 1, 'assigned-prs uses medium polling')
+  // Window focus must refetch every sectioned view so returning to the tab is fresh.
+  assert.equal((shell.match(/refetchOnWindowFocus: true/g) || []).length, 7, 'every sectioned view refetches on focus')
 })
 
 test('Cross-repo session-PR navigation keeps the just-set selection', () => {

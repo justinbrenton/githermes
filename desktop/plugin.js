@@ -1619,11 +1619,16 @@ function prKey(item) {
 
 // Every Inbox section reads the same GraphQL shape, so the row renderer is the
 // same wherever the section is declared.
+// Inbox sections poll slowly (GraphQL search) so a review request or new draft
+// surfaces without the user remounting the pane. SLOW_POLL_MS keeps the cadence
+// light — six sections at 120 s is one GraphQL search every 20 s on average.
 function useInboxSearch(queryKey, search) {
   return useQuery({
     queryKey: [ID, queryKey, 'v3', search],
     staleTime: 60_000,
+    refetchInterval: SLOW_POLL_MS,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     queryFn: async () => parseInboxPrs(await shJsonBig(inboxPrsCmd(search)).catch(() => null)),
   })
 }
@@ -1636,7 +1641,9 @@ function useTeamReviewRequestedPrs() {
   return useQuery({
     queryKey: [ID, 'team-review-requested-prs', 'v3'],
     staleTime: 60_000,
+    refetchInterval: SLOW_POLL_MS,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     queryFn: async () => {
       // `user/teams` needs the read:org scope; without it the section stays
       // empty rather than inventing rows.
@@ -1671,6 +1678,8 @@ function useAssignedPrs() {
       } catch { return [] }
     },
     staleTime: 60_000,
+    refetchInterval: MEDIUM_POLL_MS,
+    refetchOnWindowFocus: true,
   })
 }
 
@@ -1722,7 +1731,9 @@ function useCreatedIssues(state) {
   return useQuery({
     queryKey: [ID, 'created-issues', 'v4', state],
     staleTime: 60_000,
+    refetchInterval: SLOW_POLL_MS,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     queryFn: async () => {
       const parsed = await shJsonBig(createdIssuesSearchCmd(state)).catch(() => null)
       return Array.isArray(parsed) ? parsed : []
@@ -1739,7 +1750,9 @@ function useRecentIssues(state) {
       return Array.isArray(parsed) ? parsed : []
     },
     staleTime: 60_000,
+    refetchInterval: SLOW_POLL_MS,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 }
 
@@ -1751,7 +1764,9 @@ function useMentionedIssues(state) {
       return Array.isArray(parsed) ? parsed : []
     },
     staleTime: 60_000,
+    refetchInterval: SLOW_POLL_MS,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 }
 function listOf(value) {
@@ -1761,7 +1776,9 @@ function useAssignedIssues(state) {
   return useQuery({
     queryKey: [ID, 'assigned-issues', 'v4', state],
     staleTime: 60_000,
+    refetchInterval: SLOW_POLL_MS,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     queryFn: async () => {
       // Same capped-stdout trap as Recent: 30 rows with labels and a repo can
       // pass 4 KB, and a truncated read parses as nothing.
