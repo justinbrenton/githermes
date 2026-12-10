@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { paneTogglePlan } from '../desktop/plugin.js'
+import * as pluginExports from '../desktop/plugin.js'
 
 // Normalise line endings: assertions below match `{\n` shapes, and a Windows
 // checkout (core.autocrlf) hands us CRLF. The plugin is LF in every other
@@ -36,7 +37,7 @@ test('Paginated REST walks are capped and newest-first for comments', () => {
 
 test('Issue #34: polling is tiered, focus-aware and paused with the pane', () => {
   assert.equal((source.match(/refetchIntervalInBackground/g) || []).length, 0)
-  assert.equal((source.match(/refetchOnWindowFocus: true/g) || []).length, 15)
+  assert.equal((source.match(/refetchOnWindowFocus: true/g) || []).length, 8)
   assert.ok(source.includes("refetchInterval: q => livePollInterval(headerQ.data, { kind: 'checks', checks: q.state.data })"))
   assert.equal((source.match(/livePollInterval\(headerQ\.data, \{ kind: 'slow' \}\)/g) || []).length, 2)
   // The pane can be registered as a workspace tile (openWorkspace) or the plain
@@ -379,13 +380,68 @@ test('Session queries re-poll so opened/merged PRs surface without refocus', () 
   assert.equal((hook.match(/refetchInterval: MEDIUM_POLL_MS/g) || []).length, 3)
 })
 
-test('Inbox and All Issues sections auto-refresh (no stale views)', () => {
+test('Inbox and All Issues sections auto-refresh and pause with the pane', () => {
+  const body = name => {
+    const start = source.indexOf(`function ${name}(`)
+    assert.ok(start >= 0, `${name} is missing`)
+    return source.slice(start, source.indexOf('\nfunction ', start + 1))
+  }
+  // Each poller must gate both the interval and focus refetch on pane activity.
+  for (const hook of ['useInboxSearch', 'useTeamReviewRequestedPrs', 'useCreatedIssues', 'useRecentIssues', 'useMentionedIssues', 'useAssignedIssues']) {
+    assert.ok(body(hook).includes('pollWhileActive(active, SLOW_POLL_MS)'), `${hook} must gate slow polling on active`)
+    assert.ok(body(hook).includes('refetchOnWindowFocus: active'), `${hook} must gate focus refetch on active`)
+  }
+  // Thin Inbox wrappers must forward active, not silently fall back to the default.
+  for (const hook of ['useReviewRequestedPrs', 'useDraftPrs', 'useMyAuthoredPrs']) {
+    assert.match(body(hook), /useInboxSearch\([^)]*active\)/, `${hook} must forward active`)
+  }
+  const inbox = source.slice(source.indexOf('function InboxView'), source.indexOf('function useCollapsedSections'))
+  for (const call of ['useReviewRequestedPrs(active)', 'useTeamReviewRequestedPrs(active)', 'useDraftPrs(active)', 'useMyAuthoredPrs(active)']) {
+    assert.ok(inbox.includes(call), `InboxView must pass active to ${call}`)
+  }
+  const allIssues = source.slice(source.indexOf('function AllIssuesView'), source.indexOf('// Behind count only changes'))
+  for (const call of ['useAssignedIssues(state, active)', 'useCreatedIssues(state, active)', 'useRecentIssues(state, active)', 'useMentionedIssues(state, active)']) {
+    assert.ok(allIssues.includes(call), `AllIssuesView must pass active to ${call}`)
+  }
+  // Hidden workspace tiles stay mounted, so both sectioned views must receive
+  // the pane's live visibility; the full-page view has no pane and stays active.
+  assert.equal((source.match(/jsx\(InboxView, \{ repo, active: paneVisible \}\)/g) || []).length, 1)
+  assert.equal((source.match(/jsx\(AllIssuesView, \{ repo, active: paneVisible \}\)/g) || []).length, 1)
+  assert.equal((source.match(/jsx\(InboxView, \{ repo \}\)/g) || []).length, 1)
+  assert.equal((source.match(/jsx\(AllIssuesView, \{ repo \}\)/g) || []).length, 1)
+})
+
+test('pollWhileActive disables the interval when its surface is hidden', () => {
+  assert.equal(typeof pluginExports.pollWhileActive, 'function')
+  assert.equal(pluginExports.pollWhileActive(true, 120_000), 120_000)
+  assert.equal(pluginExports.pollWhileActive(false, 120_000), false)
+})
+
+test('settled section searches keep successful teams and fail only when all fail', () => {
+  assert.equal(typeof pluginExports.settledValues, 'function')
+  assert.deepEqual(pluginExports.settledValues([
+    { status: 'fulfilled', value: ['a'] },
+    { status: 'fulfilled', value: ['b'] },
+  ]), [['a'], ['b']])
+  assert.deepEqual(pluginExports.settledValues([
+    { status: 'fulfilled', value: ['a'] },
+    { status: 'rejected', reason: new Error('one team failed') },
+  ]), [['a']])
+  assert.throws(() => pluginExports.settledValues([
+    { status: 'rejected', reason: new Error('first failure') },
+    { status: 'rejected', reason: new Error('second failure') },
+  ]), /first failure/)
+})
+
+test('section pollers keep cached data on failure instead of resolving to empty', () => {
   const shell = source.slice(source.indexOf('function useInboxSearch'), source.indexOf('function PrListRow'))
-  // GraphQL-backed inbox sections poll slowly; gh-search sections at medium cadence.
-  assert.equal((shell.match(/refetchInterval: SLOW_POLL_MS/g) || []).length, 6, 'six sectioned-view queries need slow polling')
-  assert.equal((shell.match(/refetchInterval: MEDIUM_POLL_MS/g) || []).length, 1, 'assigned-prs uses medium polling')
-  // Window focus must refetch every sectioned view so returning to the tab is fresh.
-  assert.equal((shell.match(/refetchOnWindowFocus: true/g) || []).length, 7, 'every sectioned view refetches on focus')
+  assert.ok(!shell.includes('.catch(() => null)'), 'a failed poll must reject, not replace cached rows with []')
+  assert.ok(shell.includes('settledValues(await Promise.allSettled('), 'team fan-out must keep successful results')
+  assert.equal((shell.match(/q\.isError/g) || []).length, 0, 'query hooks expose errors; views render them')
+  const inbox = source.slice(source.indexOf('function InboxView'), source.indexOf('function useCollapsedSections'))
+  const allIssues = source.slice(source.indexOf('function AllIssuesView'), source.indexOf('// Behind count only changes'))
+  assert.equal((inbox.match(/q\.isError/g) || []).length, 1, 'Inbox surfaces refresh failures')
+  assert.equal((allIssues.match(/q\.isError/g) || []).length, 1, 'All Issues surfaces refresh failures')
 })
 
 test('Cross-repo session-PR navigation keeps the just-set selection', () => {

@@ -73,6 +73,11 @@ const FAST_POLL_MS = 10_000
 const MEDIUM_POLL_MS = 30_000
 const HEADER_POLL_MS = 60_000
 const SLOW_POLL_MS = 120_000
+// A workspace tile stays mounted while hidden. An interval on a hidden surface
+// keeps spawning gh processes, so pollers gate on the pane's live visibility.
+export function pollWhileActive(active, interval) {
+  return active ? interval : false
+}
 const COMMENT_MAX = 65_536
 // Lists grow by doubling --limit (gh list has no cursor); cap the ceiling so
 // busy repos can't blow the chunked shell payload.
@@ -890,29 +895,58 @@ export async function readChunksConcurrently(byteLength, readChunk, options = {}
 
 // Throws instead of skipping foreign chars: a redaction mask ('...') in the
 // stream means bytes were lost, and a silently truncated JSON is worse.
-export function hexToUtf8(hex) {
+export function hexToBytes(hex) {
   const clean = String(hex).replace(/\s+/g, '')
   if (/[^0-9a-f]/.test(clean) || clean.length % 2) throw new Error('shell output was altered in transit (non-hex bytes)')
   const bytes = new Uint8Array(clean.length / 2)
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
-  return new TextDecoder('utf-8').decode(bytes)
+  return bytes
+}
+
+export function hexToUtf8(hex) {
+  return new TextDecoder('utf-8').decode(hexToBytes(hex))
+}
+
+// First line of the big-payload read tells us whether the hex is gzipped and
+// how many hex characters to fetch. Keeping the size here avoids a second
+// shell.exec just for `wc -c`.
+export function parseHexHeader(out) {
+  const parts = String(out || '').trim().split(/\s+/)
+  const kind = parts[0]
+  const byteLength = Number(parts[1])
+  if (parts.length !== 2 || (kind !== 'gz' && kind !== 'raw') || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+    throw new Error('invalid hex transport header')
+  }
+  return { compressed: kind === 'gz', byteLength }
+}
+
+export async function gunzipToText(bytes) {
+  if (typeof DecompressionStream !== 'function') throw new Error('gzip decompression is not available')
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+  return new Response(stream).text()
+}
+
+export function hexCaptureCommand(cmd, paths, canGunzip = typeof DecompressionStream === 'function') {
+  const { raw, gz, hex } = paths
+  return `${cmd} > ${sq(raw)} && if [ ${canGunzip ? 1 : 0} -eq 1 ] && command -v gzip >/dev/null 2>&1 && gzip -n -c ${sq(raw)} > ${sq(gz)}; then od -An -v -tx1 < ${sq(gz)} | tr -cd 0-9a-f > ${sq(hex)} || exit 1; printf 'gz '; else od -An -v -tx1 < ${sq(raw)} | tr -cd 0-9a-f > ${sq(hex)} || exit 1; printf 'raw '; fi; wc -c < ${sq(hex)}`
 }
 
 async function shBig(cmd) {
   const tag = `ghprs.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-  const raw = `/tmp/${tag}.raw`, hex = `/tmp/${tag}.hex`
+  const paths = { raw: `/tmp/${tag}.raw`, gz: `/tmp/${tag}.gz`, hex: `/tmp/${tag}.hex` }
   try {
-    // od -An -v -tx1 is POSIX: BSD od on macOS, coreutils od in Git for Windows' bash.
-    // -v keeps repeated lines (od collapses them to `*` otherwise).
-    await sh(`${cmd} > ${sq(raw)} && od -An -v -tx1 < ${sq(raw)} | tr -cd 0-9a-f > ${sq(hex)}`)
-    const byteLength = Number(await sh(`wc -c < ${sq(hex)}`))
+    // gzip shrinks JSON several-fold; hex-encoding the compressed bytes cuts the
+    // number of 4 KB chunk reads. Raw hex remains the fallback when gzip or the
+    // runtime decompressor is unavailable.
+    const header = await sh(hexCaptureCommand(cmd, paths))
+    const { compressed, byteLength } = parseHexHeader(header)
     const out = await readChunksConcurrently(
       byteLength,
-      off => sh(`tail -c +${off} ${sq(hex)} | head -c 3800`),
+      off => sh(`tail -c +${off} ${sq(paths.hex)} | head -c 3800`),
     )
-    return hexToUtf8(out)
+    return compressed ? await gunzipToText(hexToBytes(out)) : hexToUtf8(out)
   } finally {
-    sh(`unlink ${sq(raw)}; unlink ${sq(hex)}`).catch(() => {})
+    sh(`unlink ${sq(paths.raw)}; unlink ${sq(paths.gz)}; unlink ${sq(paths.hex)}`).catch(() => {})
   }
 }
 
@@ -1620,52 +1654,69 @@ function prKey(item) {
 // Every Inbox section reads the same GraphQL shape, so the row renderer is the
 // same wherever the section is declared.
 // Inbox sections poll slowly (GraphQL search) so a review request or new draft
-// surfaces without the user remounting the pane. SLOW_POLL_MS keeps the cadence
-// light — six sections at 120 s is one GraphQL search every 20 s on average.
-function useInboxSearch(queryKey, search) {
+// surfaces without the user remounting the pane. Cadence is per query: the team
+// section also fans out one search per team, so "six sections" is not six calls.
+function useInboxSearch(queryKey, search, active = true) {
   return useQuery({
     queryKey: [ID, queryKey, 'v3', search],
     staleTime: 60_000,
-    refetchInterval: SLOW_POLL_MS,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    queryFn: async () => parseInboxPrs(await shJsonBig(inboxPrsCmd(search)).catch(() => null)),
+    refetchOnWindowFocus: active,
+    queryFn: async () => parseInboxPrs(await shJsonBig(inboxPrsCmd(search))),
   })
 }
 
-function useReviewRequestedPrs() {
-  return useInboxSearch('review-requested-prs', INBOX_SEARCHES.review)
+function useReviewRequestedPrs(active = true) {
+  return useInboxSearch('review-requested-prs', INBOX_SEARCHES.review, active)
 }
 
-function useTeamReviewRequestedPrs() {
+// One failed team search should not discard rows from the teams that answered.
+// Reject only when every search failed, so React Query keeps the cached section.
+export function settledValues(results) {
+  const values = []
+  let firstError
+  for (const result of Array.isArray(results) ? results : []) {
+    if (result.status === 'fulfilled') values.push(result.value)
+    else if (!firstError) firstError = result.reason
+  }
+  if (!values.length && firstError) throw firstError
+  return values
+}
+
+function useTeamReviewRequestedPrs(active = true) {
   return useQuery({
     queryKey: [ID, 'team-review-requested-prs', 'v3'],
     staleTime: 60_000,
-    refetchInterval: SLOW_POLL_MS,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: active,
     queryFn: async () => {
-      // `user/teams` needs the read:org scope; without it the section stays
-      // empty rather than inventing rows.
-      const teamsRaw = await sh(`${GH} api user/teams --paginate --jq ${sq('[.[].slug]')}`).catch(() => '')
+      // `user/teams` needs the read:org scope. Keep the section empty for that
+      // permanent auth gap, but let transient failures reject so React Query
+      // retains the last good rows instead of replacing them with [].
+      const teamsRaw = await sh(`${GH} api user/teams --paginate --jq ${sq('[.[].slug]')}`).catch(err => {
+        if (/read:org|missing required scopes/i.test(String(err?.message || err))) return ''
+        throw err
+      })
       const teams = parseTeamSlugs(teamsRaw).slice(0, 8)
       if (!teams.length) return []
-      const outputs = await Promise.all(
-        teams.map(team => shJsonBig(inboxPrsCmd(inboxTeamSearch(team))).catch(() => null)),
-      )
+      const outputs = settledValues(await Promise.allSettled(
+        teams.map(team => shJsonBig(inboxPrsCmd(inboxTeamSearch(team)))),
+      ))
       return dedupePrs(outputs.flatMap(parseInboxPrs))
     },
   })
 }
 
-function useDraftPrs() {
-  return useInboxSearch('draft-prs', INBOX_SEARCHES.drafts)
+function useDraftPrs(active = true) {
+  return useInboxSearch('draft-prs', INBOX_SEARCHES.drafts, active)
 }
 
 // One global read of the user's open PRs, carrying the review decision, merge
 // state and check rollup that the three status sections need.
-function useMyAuthoredPrs() {
-  return useInboxSearch('my-authored-prs', INBOX_SEARCHES.mine)
+function useMyAuthoredPrs(active = true) {
+  return useInboxSearch('my-authored-prs', INBOX_SEARCHES.mine, active)
 }
 function useAssignedPrs() {
   return useQuery({
@@ -1678,8 +1729,6 @@ function useAssignedPrs() {
       } catch { return [] }
     },
     staleTime: 60_000,
-    refetchInterval: MEDIUM_POLL_MS,
-    refetchOnWindowFocus: true,
   })
 }
 
@@ -1727,62 +1776,62 @@ export function mentionedIssuesSearchCmd(state) {
   return issueSearchCmd(['--mentions', '@me', '--archived=false', issueSearchStateArg(state), '--sort', 'updated', '--order', 'desc', '--limit', '5', '--json', ISSUE_SEARCH_FIELDS])
 }
 
-function useCreatedIssues(state) {
+function useCreatedIssues(state, active = true) {
   return useQuery({
     queryKey: [ID, 'created-issues', 'v4', state],
     staleTime: 60_000,
-    refetchInterval: SLOW_POLL_MS,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: active,
     queryFn: async () => {
-      const parsed = await shJsonBig(createdIssuesSearchCmd(state)).catch(() => null)
+      const parsed = await shJsonBig(createdIssuesSearchCmd(state))
       return Array.isArray(parsed) ? parsed : []
     },
   })
 }
-function useRecentIssues(state) {
+function useRecentIssues(state, active = true) {
   return useQuery({
     queryKey: [ID, 'recent-issues', 'v4', state],
     queryFn: async () => {
       // 30 rows with url/author/repository can pass the gateway's 4 KB stdout
       // cap that sh() inherits, which truncates the JSON mid-string.
-      const parsed = await shJsonBig(recentIssuesSearchCmd(state)).catch(() => null)
+      const parsed = await shJsonBig(recentIssuesSearchCmd(state))
       return Array.isArray(parsed) ? parsed : []
     },
     staleTime: 60_000,
-    refetchInterval: SLOW_POLL_MS,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: active,
   })
 }
 
-function useMentionedIssues(state) {
+function useMentionedIssues(state, active = true) {
   return useQuery({
     queryKey: [ID, 'mentioned-issues', 'v4', state],
     queryFn: async () => {
-      const parsed = await shJsonBig(mentionedIssuesSearchCmd(state)).catch(() => null)
+      const parsed = await shJsonBig(mentionedIssuesSearchCmd(state))
       return Array.isArray(parsed) ? parsed : []
     },
     staleTime: 60_000,
-    refetchInterval: SLOW_POLL_MS,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: active,
   })
 }
 function listOf(value) {
   return Array.isArray(value) ? value : []
 }
-function useAssignedIssues(state) {
+function useAssignedIssues(state, active = true) {
   return useQuery({
     queryKey: [ID, 'assigned-issues', 'v4', state],
     staleTime: 60_000,
-    refetchInterval: SLOW_POLL_MS,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: active,
     queryFn: async () => {
       // Same capped-stdout trap as Recent: 30 rows with labels and a repo can
       // pass 4 KB, and a truncated read parses as nothing.
-      const parsed = await shJsonBig(assignedIssuesSearchCmd(state)).catch(() => null)
+      const parsed = await shJsonBig(assignedIssuesSearchCmd(state))
       return Array.isArray(parsed) ? parsed : []
     },
   })
@@ -1830,16 +1879,16 @@ function PrListRow({ pr, onOpen, onFilter }) {
   })
 }
 
-function InboxView({ repo }) {
+function InboxView({ repo, active = true }) {
   const query = useValue($listQuery)
   const [collapsed, toggleSection] = useCollapsedSections()
   const matches = list => filterInboxList(list, query)
 
-  const reviewQ = useReviewRequestedPrs()
-  const teamQ = useTeamReviewRequestedPrs()
-  const draftQ = useDraftPrs()
+  const reviewQ = useReviewRequestedPrs(active)
+  const teamQ = useTeamReviewRequestedPrs(active)
+  const draftQ = useDraftPrs(active)
   // One global read feeds the three status sections.
-  const mineQ = useMyAuthoredPrs()
+  const mineQ = useMyAuthoredPrs(active)
   const mine = listOf(mineQ.data)
 
   const reviewList = matches(listOf(reviewQ.data))
@@ -1854,21 +1903,32 @@ function InboxView({ repo }) {
 
   const openPr = pr => navigateToSessionPr(pr?.repository?.nameWithOwner || repo || '', pr.number)
 
-  const section = (key, icon, title, q, list, emptyText) => jsxs('section', {
-    className: sectionClass,
-    children: [
-      jsx(SectionHeader, { icon, title, count: list.length, collapsed: !!collapsed[key], onToggle: () => toggleSection(key) }),
-      collapsed[key] ? null : list.length
-        ? list.map(pr => jsx(PrListRow, {
-          pr,
-          onFilter: setListFilter,
-          onOpen: () => openPr(pr),
-        }, String(pr.url || `${pr?.repository?.nameWithOwner || ''}#${pr.number}`)))
-        : q.isLoading && !q.data
-          ? jsx('p', { className: subClass + ' px-3', children: 'Loading…' })
-          : jsx('p', { className: subClass + ' px-3 italic', children: emptyText }),
-    ],
-  })
+  const section = (key, icon, title, q, list, emptyText) => {
+    const failed = q.isError
+    const body = list.length
+      ? list.map(pr => jsx(PrListRow, {
+        pr,
+        onFilter: setListFilter,
+        onOpen: () => openPr(pr),
+      }, String(pr.url || `${pr?.repository?.nameWithOwner || ''}#${pr.number}`)))
+      : q.isLoading && !q.data
+        ? jsx('p', { className: subClass + ' px-3', children: 'Loading…' })
+        : failed
+          ? null
+          : jsx('p', { className: subClass + ' px-3 italic', children: emptyText })
+    return jsxs('section', {
+      className: sectionClass,
+      children: [
+        jsx(SectionHeader, { icon, title, count: list.length, collapsed: !!collapsed[key], onToggle: () => toggleSection(key) }),
+        collapsed[key] ? null : jsxs('div', { children: [
+          failed
+            ? jsx('p', { className: subClass + ' px-3 text-(--ui-red)', children: list.length ? `Could not refresh; showing ${list.length} cached.` : 'Could not load.' })
+            : null,
+          body,
+        ] }),
+      ],
+    })
+  }
 
   return jsx(ScrollArea, { className: 'h-full', children: jsx('div', { className: 'gh-list', children: [
     section('inbox-review', 'eye', 'Needs your review', reviewQ, reviewList, 'Nothing is waiting on your review.'),
@@ -1945,14 +2005,14 @@ function IssueListRow({ issue, onOpen, onFilter }) {
   })
 }
 
-function AllIssuesView({ repo }) {
+function AllIssuesView({ repo, active = true }) {
   const state = useValue($issueState)
   const query = useValue($listQuery)
   const [collapsed, toggleSection] = useCollapsedSections()
-  const assignedQ = useAssignedIssues(state)
-  const createdQ = useCreatedIssues(state)
-  const recentQ = useRecentIssues(state)
-  const mentionedQ = useMentionedIssues(state)
+  const assignedQ = useAssignedIssues(state, active)
+  const createdQ = useCreatedIssues(state, active)
+  const recentQ = useRecentIssues(state, active)
+  const mentionedQ = useMentionedIssues(state, active)
   const listOf = q => (Array.isArray(q.data) ? q.data : [])
   const allAssigned = listOf(assignedQ)
   const allCreated = listOf(createdQ)
@@ -1973,6 +2033,7 @@ function AllIssuesView({ repo }) {
 
   const section = (key, icon, title, q, list, empty) => {
     const isCollapsed = !!collapsed[key]
+    const failed = q.isError
     const body = list.length
       ? list.map(it => jsx(IssueListRow, {
         issue: it,
@@ -1983,12 +2044,19 @@ function AllIssuesView({ repo }) {
       }#${it.number}`))
       : q.isLoading && !q.data
         ? jsx('p', { className: subClass + ' px-3', children: 'Loading…' })
-        : jsx('p', { className: subClass + ' px-3 italic', children: empty })
+        : failed
+          ? null
+          : jsx('p', { className: subClass + ' px-3 italic', children: empty })
     return jsxs('section', {
       className: 'mb-3',
       children: [
         jsx(SectionHeader, { icon, title, count: list.length, collapsed: isCollapsed, onToggle: () => toggleSection(key) }),
-        isCollapsed ? null : body,
+        isCollapsed ? null : jsxs('div', { children: [
+          failed
+            ? jsx('p', { className: subClass + ' px-3 text-(--ui-red)', children: list.length ? `Could not refresh; showing ${list.length} cached.` : 'Could not load.' })
+            : null,
+          body,
+        ] }),
       ],
     })
   }
@@ -4465,9 +4533,9 @@ function GitHubPane() {
         children: tab === 'prs'
           ? jsx(PrList, { repo, query, active: paneVisible, onOpen: n => $selPr.set(n) })
           : tab === 'inbox'
-            ? jsx(InboxView, { repo })
+            ? jsx(InboxView, { repo, active: paneVisible })
             : tab === 'all-issues'
-              ? jsx(AllIssuesView, { repo })
+              ? jsx(AllIssuesView, { repo, active: paneVisible })
               : jsx(IssueList, { repo, query, active: paneVisible, onOpen: n => $selIssue.set(n) }),
       }),
     ],
