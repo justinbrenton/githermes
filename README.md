@@ -149,8 +149,8 @@ Open the pane from the GitHub entry in the sidebar, or run `Open GitHub pane`. P
 
 | Tab | What it is for |
 | --- | --- |
-| PRs | Open pull requests in the selected repository, filterable by Open, Closed or All |
-| Issues | The repository's issues, same filter |
+| PRs | Pull requests in the selected repository, filterable by Open, Closed, Merged or All |
+| Issues | The repository's issues, filterable by Open, Closed or All |
 | Inbox | Your own PR work across every repository, grouped by what it needs from you |
 | All Issues | Issues assigned to you, created by you, recently updated, or mentioning you |
 
@@ -158,14 +158,17 @@ Open views refresh while the pane is visible: lists every 30 seconds, Inbox and 
 
 A pull request row shows state, number and title, author, labels, branch, added and removed lines, file count, age, and CI and review chips. An issue row shows title, labels, author and age. Author and label chips fill the search box when clicked.
 
-Search reaches all four tabs, including sections inside Inbox and All Issues. `#214` jumps to that item and never matches `#1214`. `author:octocat`, `label:bug` and `repo:owner/name` narrow the list, and quoted values work when a value has a space.
+Search reaches all four tabs, including sections inside Inbox and All Issues. `author:octocat` and `label:bug` work everywhere, and quoted values work when a value has a space. `repo:owner/name` narrows Inbox and All Issues only; the PRs and Issues list payloads carry no repository field, so it matches nothing there. `#N` is exact in every tab and never matches `#1214`. The PRs and Issues tabs also fetch an exact number outside the loaded page; Inbox and All Issues filter only the rows already loaded.
 
 Shortcuts are few. `/` focuses the search box, `Escape` clears the query while the search box is focused, and `Enter` opens the result only when the search box is focused and exactly one row remains.
 
 Merging happens in the pane. Choose squash, merge or rebase, and optionally delete the branch. The confirmation panel shows what will happen first.
 
-Two commands sit in the command palette:
+Detail views also support comments, approving another author's open PR, Ask Hermes prompts, and assigning the item to a bot.
 
+Three commands sit in the command palette:
+
+- `Open GitHub pane` opens or reveals the docked pane
 - `GitHub: Open page` opens the full-page view instead of the docked pane
 - `GitHub: Toggle opening chat links in pane` decides whether GitHub links from chat open in the pane or the browser
 
