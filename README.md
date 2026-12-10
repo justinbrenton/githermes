@@ -72,7 +72,7 @@ Commits and issues:
 | Clickable filters | Author and label chips are buttons on every row in all four tabs. A click fills the search box with `author:name` or `label:name` |
 | Empty states | An empty list says why, then offers a way out: clear the search, show all items, switch item type, or open the repository |
 | Collapsible sections | Inbox and All Issues sections fold from their header, and the choice survives a restart |
-| Refresh indicator | The header shows when the data last updated, and switches to `Updating...` while a fetch runs |
+| Refresh indicator | The header shows a spinner and `Updating...` while a fetch runs. The `Updated ... ago` timestamp currently follows repository discovery, not every tab |
 
 ### Inherited from upstream
 
@@ -105,8 +105,9 @@ To install by hand, copy the plugin file into the directory the app reads:
 
 ```bash
 # macOS and Linux
-mkdir -p ~/.hermes/desktop-plugins/githermes
-cp desktop/plugin.js ~/.hermes/desktop-plugins/githermes/plugin.js
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+mkdir -p "$HERMES_HOME/desktop-plugins/githermes"
+cp desktop/plugin.js "$HERMES_HOME/desktop-plugins/githermes/plugin.js"
 ```
 
 ```powershell
@@ -129,7 +130,7 @@ If you installed by hand, copy `desktop/plugin.js` over the old file. Nothing el
 hermes plugins remove githermes
 ```
 
-Plugin storage is namespaced by id, so removing and reinstalling clears the saved repository and your collapsed sections.
+Plugin storage is namespaced by id. Removing the install does not erase the saved pane state; reinstalling under the same id reuses it.
 
 ## Coming from upstream
 
@@ -153,11 +154,13 @@ Open the pane from the GitHub entry in the sidebar, or run `Open GitHub pane`. P
 | Inbox | Your own PR work across every repository, grouped by what it needs from you |
 | All Issues | Issues assigned to you, created by you, recently updated, or mentioning you |
 
+Open views refresh while the pane is visible: lists every 30 seconds, Inbox and All Issues every 2 minutes, and PR detail adapts from 10 seconds for active checks to 2 minutes for files and commits. Polling pauses when the pane is hidden or the app window is in the background.
+
 A pull request row shows state, number and title, author, labels, branch, added and removed lines, file count, age, and CI and review chips. An issue row shows title, labels, author and age. Author and label chips fill the search box when clicked.
 
 Search reaches all four tabs, including sections inside Inbox and All Issues. `#214` jumps to that item and never matches `#1214`. `author:octocat`, `label:bug` and `repo:owner/name` narrow the list, and quoted values work when a value has a space.
 
-Shortcuts are few. `/` focuses the search box, `Escape` clears the query, and `Enter` opens the result when one row is left.
+Shortcuts are few. `/` focuses the search box, `Escape` clears the query while the search box is focused, and `Enter` opens the result only when the search box is focused and exactly one row remains.
 
 Merging happens in the pane. Choose squash, merge or rebase, and optionally delete the branch. The confirmation panel shows what will happen first.
 
@@ -188,7 +191,7 @@ Confirm the plugin is installed and enabled with `hermes plugins list`. If you c
 
 - "Needs your team's review" reads your team list first, which needs a `gh` token with the `read:org` scope. Without it that section stays empty while the other five work.
 - Inbox covers open pull requests only.
-- Inbox sections cap at 50 rows. The issue sections cap at 30, and Mentioned at 5.
+- Each Inbox search returns at most 50 pull requests; the team section can aggregate more across teams. The issue sections cap at 30, and Mentioned at 5.
 - No column customization, bulk actions, saved filters or multi-repo switcher.
 
 ## Development
