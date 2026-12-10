@@ -21,7 +21,7 @@ test('every All Issues hook takes a state and puts it in its query key', () => {
     const start = source.indexOf(`function ${hook}(`)
     assert.ok(start >= 0, `${hook} is missing`)
     const body = source.slice(start, source.indexOf('\nfunction ', start + 1))
-    assert.match(body, new RegExp(`function ${hook}\\([^)]*state\\)`), `${hook} must accept state`)
+    assert.match(body, new RegExp(`function ${hook}\\(state, active = true\\)`), `${hook} must accept state and activity`)
     assert.match(body, /queryKey: \[ID, '[a-z-]+',[^\]]*state\]/, `${hook} must key its cache on state`)
   }
 })
@@ -31,7 +31,7 @@ test('All Issues view reads the issue state atom and passes it down', () => {
   const body = source.slice(start, source.indexOf('\nfunction ', start + 1))
   assert.ok(body.includes('const state = useValue($issueState)'), 'AllIssuesView must read $issueState')
   for (const hook of ['useAssignedIssues', 'useCreatedIssues', 'useRecentIssues', 'useMentionedIssues']) {
-    assert.ok(body.includes(`${hook}(state)`), `${hook} must receive the state`)
+    assert.ok(body.includes(`${hook}(state, active)`), `${hook} must receive the state and pane activity`)
   }
 })
 
