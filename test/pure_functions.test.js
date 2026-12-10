@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   labelTextColor,
   parsePatch,
@@ -43,7 +46,11 @@ import {
   issuePlan,
   deriveChunkOffsets,
   readChunksConcurrently,
+  hexToBytes,
   hexToUtf8,
+  gunzipToText,
+  parseHexHeader,
+  hexCaptureCommand,
   listKeyAction,
   buildAssignPlan,
   listAssignableBots,
@@ -685,6 +692,45 @@ test('shBig hex transport round-trips through the real od pipeline', () => {
   const hex = execFileSync('sh', ['-c', 'od -An -v -tx1 | tr -cd 0-9a-f'], { input: payload, encoding: 'utf8' })
   assert.match(hex, /^[0-9a-f]+$/)
   assert.equal(hexToUtf8(hex), payload)
+})
+
+test('gzip hex transport round-trips every byte through the real pipeline', async () => {
+  const payload = `{"body":"## Context 😀"}\n${'same line\n'.repeat(80)}{"a":1}`
+  const hex = execFileSync('sh', ['-c', 'gzip -n -c | od -An -v -tx1 | tr -cd 0-9a-f'], { input: payload, encoding: 'utf8' })
+  const header = parseHexHeader(`gz ${hex.replace(/\s+/g, '').length}`)
+  assert.equal(header.compressed, true)
+  assert.equal(header.byteLength, hex.replace(/\s+/g, '').length)
+  assert.equal(await gunzipToText(hexToBytes(hex)), payload)
+})
+
+test('hex transport header distinguishes compressed and raw payloads', () => {
+  assert.deepEqual(parseHexHeader('gz 120\n'), { compressed: true, byteLength: 120 })
+  assert.deepEqual(parseHexHeader('raw 0'), { compressed: false, byteLength: 0 })
+  assert.throws(() => parseHexHeader(''), /invalid hex transport header/)
+  assert.throws(() => parseHexHeader('zip 12'), /invalid hex transport header/)
+  assert.throws(() => parseHexHeader('gz nope'), /invalid hex transport header/)
+})
+
+test('hex capture command reports exact length and round-trips through the shell', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ghprs-test-')).replace(/\\/g, '/')
+  const paths = { raw: `${dir}/payload.raw`, gz: `${dir}/payload.gz`, hex: `${dir}/payload.hex` }
+  const payload = `{"body":"## Context 😀"}\n${'same line\n'.repeat(40)}{"a":1}`
+  const cmd = `printf %s ${sq(payload)}`
+  try {
+    const compressedHeader = parseHexHeader(execFileSync('sh', ['-c', hexCaptureCommand(cmd, paths, true)], { encoding: 'utf8' }))
+    assert.equal(compressedHeader.compressed, true)
+    const compressedHex = readFileSync(paths.hex, 'utf8')
+    assert.equal(compressedHex.replace(/\s+/g, '').length, compressedHeader.byteLength)
+    assert.equal(await gunzipToText(hexToBytes(compressedHex)), payload)
+
+    const rawHeader = parseHexHeader(execFileSync('sh', ['-c', hexCaptureCommand(cmd, paths, false)], { encoding: 'utf8' }))
+    assert.equal(rawHeader.compressed, false)
+    const rawHex = readFileSync(paths.hex, 'utf8')
+    assert.equal(rawHex.replace(/\s+/g, '').length, rawHeader.byteLength)
+    assert.equal(hexToUtf8(rawHex), payload)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('hexToUtf8 fails loudly on a redacted stream', () => {

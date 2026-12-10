@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { paneTogglePlan } from '../desktop/plugin.js'
+import * as pluginExports from '../desktop/plugin.js'
 
 // Normalise line endings: assertions below match `{\n` shapes, and a Windows
 // checkout (core.autocrlf) hands us CRLF. The plugin is LF in every other
@@ -128,7 +129,7 @@ test('Issue #30: list filter tokens keep row and token actions separate', () => 
   assert.ok(row.includes("role: 'button'"), 'row opens on click through a div')
   assert.ok(row.includes("onFilter(event, 'author'"), 'author token must filter')
   assert.ok(row.includes("onFilter(event, 'label'"), 'label token must filter')
-  assert.equal((source.match(/onFilter: setListFilter/g) || []).length, 2, 'both tabs share the filter handler')
+  assert.equal((source.match(/onFilter: setListFilter/g) || []).length, 4, 'both tab pairs share the filter handler')
   assert.ok(source.includes('$listQuery.set(`${field}:${JSON.stringify(String(value))}`)'))
 })
 
@@ -254,8 +255,8 @@ test('Issue #64 review: a pending manual check cannot revert a newer repo', () =
 })
 
 test('Issue #55: lists cap explicitly and load more on demand', () => {
-  const prs = source.slice(source.indexOf('function PrList({'), source.indexOf('function IssueList'))
-  const issues = source.slice(source.indexOf('function IssueList'), source.indexOf('function AssignToBot'))
+  const prs = source.slice(source.indexOf('function PrList({'), source.indexOf('function IssueList('))
+  const issues = source.slice(source.indexOf('function IssueList('), source.indexOf('function AssignToBot'))
   const foot = source.slice(source.indexOf('function ListMoreFooter'), source.indexOf('function PrList({'))
   assert.ok(foot.includes("children: 'Show more'"), 'footer: load-more missing')
   assert.ok(foot.includes("children: 'Retry'"), 'footer: retry missing')
@@ -280,7 +281,7 @@ test('PR list rows carry a state indicator open/draft/merged/closed', () => {
 
 test('the Inbox and the PR tab render the identical card', () => {
   const inbox = source.slice(source.indexOf('function InboxView'), source.indexOf('function useCollapsedSections'))
-  const prs = source.slice(source.indexOf('function PrList({'), source.indexOf('function IssueList'))
+  const prs = source.slice(source.indexOf('function PrList({'), source.indexOf('function IssueList('))
   for (const [name, list] of [['inbox', inbox], ['prs', prs]]) {
     assert.ok(list.includes('jsx(PrListRow, {'), `${name}: must render the shared card`)
   }
@@ -290,6 +291,23 @@ test('the Inbox and the PR tab render the identical card', () => {
   const card = source.slice(source.indexOf('function PrListRow'), source.indexOf('function InboxView'))
   assert.ok(card.includes('pr.headRefName'), 'the branch name is the mono token')
   assert.ok(!card.includes('nameWithOwner'), 'the card must not print a full repo name')
+})
+
+test('the Issues tab and All Issues render the identical card', () => {
+  const allStart = source.indexOf('function AllIssuesView')
+  const all = source.slice(allStart, source.indexOf('\nfunction ', allStart + 1))
+  const list = source.slice(source.indexOf('function IssueList('), source.indexOf('function AssignToBot'))
+  for (const [name, view] of [['all-issues', all], ['issues', list]]) {
+    assert.ok(view.includes('jsx(IssueListRow, {'), `${name}: must render the shared card`)
+  }
+  const card = source.slice(source.indexOf('function IssueListRow'), source.indexOf('function AllIssuesView'))
+  // The card is a div with an inner button, which is what lets the author and
+  // label tokens be buttons themselves.
+  assert.ok(card.includes("role: 'button'"), 'row opens on click through a div')
+  assert.ok(card.includes("onFilter(event, 'author'"), 'author token must filter')
+  assert.ok(card.includes("onFilter(event, 'label'"), 'label token must filter')
+  assert.ok(card.includes('gh-card-arrow'), 'same chevron as the other tabs')
+  assert.ok(!card.includes('repository'), 'no repo chip: the Issues tab does not print one')
 })
 
 test('Repo picker rows drag to reorder and the order persists', () => {
@@ -360,6 +378,70 @@ test('Merged transcript PRs unlink: session falls back until the next PR', () =>
 test('Session queries re-poll so opened/merged PRs surface without refocus', () => {
   const hook = source.slice(source.indexOf('function useSessionGit'), source.indexOf('function StateDot'))
   assert.equal((hook.match(/refetchInterval: MEDIUM_POLL_MS/g) || []).length, 3)
+})
+
+test('Inbox and All Issues sections auto-refresh and pause with the pane', () => {
+  const body = name => {
+    const start = source.indexOf(`function ${name}(`)
+    assert.ok(start >= 0, `${name} is missing`)
+    return source.slice(start, source.indexOf('\nfunction ', start + 1))
+  }
+  // Each poller must gate both the interval and focus refetch on pane activity.
+  for (const hook of ['useInboxSearch', 'useTeamReviewRequestedPrs', 'useCreatedIssues', 'useRecentIssues', 'useMentionedIssues', 'useAssignedIssues']) {
+    assert.ok(body(hook).includes('pollWhileActive(active, SLOW_POLL_MS)'), `${hook} must gate slow polling on active`)
+    assert.ok(body(hook).includes('refetchOnWindowFocus: active'), `${hook} must gate focus refetch on active`)
+  }
+  // Thin Inbox wrappers must forward active, not silently fall back to the default.
+  for (const hook of ['useReviewRequestedPrs', 'useDraftPrs', 'useMyAuthoredPrs']) {
+    assert.match(body(hook), /useInboxSearch\([^)]*active\)/, `${hook} must forward active`)
+  }
+  const inbox = source.slice(source.indexOf('function InboxView'), source.indexOf('function useCollapsedSections'))
+  for (const call of ['useReviewRequestedPrs(active)', 'useTeamReviewRequestedPrs(active)', 'useDraftPrs(active)', 'useMyAuthoredPrs(active)']) {
+    assert.ok(inbox.includes(call), `InboxView must pass active to ${call}`)
+  }
+  const allIssues = source.slice(source.indexOf('function AllIssuesView'), source.indexOf('// Behind count only changes'))
+  for (const call of ['useAssignedIssues(state, active)', 'useCreatedIssues(state, active)', 'useRecentIssues(state, active)', 'useMentionedIssues(state, active)']) {
+    assert.ok(allIssues.includes(call), `AllIssuesView must pass active to ${call}`)
+  }
+  // Hidden workspace tiles stay mounted, so both sectioned views must receive
+  // the pane's live visibility; the full-page view has no pane and stays active.
+  assert.equal((source.match(/jsx\(InboxView, \{ repo, active: paneVisible \}\)/g) || []).length, 1)
+  assert.equal((source.match(/jsx\(AllIssuesView, \{ repo, active: paneVisible \}\)/g) || []).length, 1)
+  assert.equal((source.match(/jsx\(InboxView, \{ repo \}\)/g) || []).length, 1)
+  assert.equal((source.match(/jsx\(AllIssuesView, \{ repo \}\)/g) || []).length, 1)
+})
+
+test('pollWhileActive disables the interval when its surface is hidden', () => {
+  assert.equal(typeof pluginExports.pollWhileActive, 'function')
+  assert.equal(pluginExports.pollWhileActive(true, 120_000), 120_000)
+  assert.equal(pluginExports.pollWhileActive(false, 120_000), false)
+})
+
+test('settled section searches keep successful teams and fail only when all fail', () => {
+  assert.equal(typeof pluginExports.settledValues, 'function')
+  assert.deepEqual(pluginExports.settledValues([
+    { status: 'fulfilled', value: ['a'] },
+    { status: 'fulfilled', value: ['b'] },
+  ]), [['a'], ['b']])
+  assert.deepEqual(pluginExports.settledValues([
+    { status: 'fulfilled', value: ['a'] },
+    { status: 'rejected', reason: new Error('one team failed') },
+  ]), [['a']])
+  assert.throws(() => pluginExports.settledValues([
+    { status: 'rejected', reason: new Error('first failure') },
+    { status: 'rejected', reason: new Error('second failure') },
+  ]), /first failure/)
+})
+
+test('section pollers keep cached data on failure instead of resolving to empty', () => {
+  const shell = source.slice(source.indexOf('function useInboxSearch'), source.indexOf('function PrListRow'))
+  assert.ok(!shell.includes('.catch(() => null)'), 'a failed poll must reject, not replace cached rows with []')
+  assert.ok(shell.includes('settledValues(await Promise.allSettled('), 'team fan-out must keep successful results')
+  assert.equal((shell.match(/q\.isError/g) || []).length, 0, 'query hooks expose errors; views render them')
+  const inbox = source.slice(source.indexOf('function InboxView'), source.indexOf('function useCollapsedSections'))
+  const allIssues = source.slice(source.indexOf('function AllIssuesView'), source.indexOf('// Behind count only changes'))
+  assert.equal((inbox.match(/q\.isError/g) || []).length, 1, 'Inbox surfaces refresh failures')
+  assert.equal((allIssues.match(/q\.isError/g) || []).length, 1, 'All Issues surfaces refresh failures')
 })
 
 test('Cross-repo session-PR navigation keeps the just-set selection', () => {

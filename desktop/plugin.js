@@ -73,6 +73,11 @@ const FAST_POLL_MS = 10_000
 const MEDIUM_POLL_MS = 30_000
 const HEADER_POLL_MS = 60_000
 const SLOW_POLL_MS = 120_000
+// A workspace tile stays mounted while hidden. An interval on a hidden surface
+// keeps spawning gh processes, so pollers gate on the pane's live visibility.
+export function pollWhileActive(active, interval) {
+  return active ? interval : false
+}
 const COMMENT_MAX = 65_536
 // Lists grow by doubling --limit (gh list has no cursor); cap the ceiling so
 // busy repos can't blow the chunked shell payload.
@@ -890,29 +895,58 @@ export async function readChunksConcurrently(byteLength, readChunk, options = {}
 
 // Throws instead of skipping foreign chars: a redaction mask ('...') in the
 // stream means bytes were lost, and a silently truncated JSON is worse.
-export function hexToUtf8(hex) {
+export function hexToBytes(hex) {
   const clean = String(hex).replace(/\s+/g, '')
   if (/[^0-9a-f]/.test(clean) || clean.length % 2) throw new Error('shell output was altered in transit (non-hex bytes)')
   const bytes = new Uint8Array(clean.length / 2)
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
-  return new TextDecoder('utf-8').decode(bytes)
+  return bytes
+}
+
+export function hexToUtf8(hex) {
+  return new TextDecoder('utf-8').decode(hexToBytes(hex))
+}
+
+// First line of the big-payload read tells us whether the hex is gzipped and
+// how many hex characters to fetch. Keeping the size here avoids a second
+// shell.exec just for `wc -c`.
+export function parseHexHeader(out) {
+  const parts = String(out || '').trim().split(/\s+/)
+  const kind = parts[0]
+  const byteLength = Number(parts[1])
+  if (parts.length !== 2 || (kind !== 'gz' && kind !== 'raw') || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+    throw new Error('invalid hex transport header')
+  }
+  return { compressed: kind === 'gz', byteLength }
+}
+
+export async function gunzipToText(bytes) {
+  if (typeof DecompressionStream !== 'function') throw new Error('gzip decompression is not available')
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+  return new Response(stream).text()
+}
+
+export function hexCaptureCommand(cmd, paths, canGunzip = typeof DecompressionStream === 'function') {
+  const { raw, gz, hex } = paths
+  return `${cmd} > ${sq(raw)} && if [ ${canGunzip ? 1 : 0} -eq 1 ] && command -v gzip >/dev/null 2>&1 && gzip -n -c ${sq(raw)} > ${sq(gz)}; then od -An -v -tx1 < ${sq(gz)} | tr -cd 0-9a-f > ${sq(hex)} || exit 1; printf 'gz '; else od -An -v -tx1 < ${sq(raw)} | tr -cd 0-9a-f > ${sq(hex)} || exit 1; printf 'raw '; fi; wc -c < ${sq(hex)}`
 }
 
 async function shBig(cmd) {
   const tag = `ghprs.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-  const raw = `/tmp/${tag}.raw`, hex = `/tmp/${tag}.hex`
+  const paths = { raw: `/tmp/${tag}.raw`, gz: `/tmp/${tag}.gz`, hex: `/tmp/${tag}.hex` }
   try {
-    // od -An -v -tx1 is POSIX: BSD od on macOS, coreutils od in Git for Windows' bash.
-    // -v keeps repeated lines (od collapses them to `*` otherwise).
-    await sh(`${cmd} > ${sq(raw)} && od -An -v -tx1 < ${sq(raw)} | tr -cd 0-9a-f > ${sq(hex)}`)
-    const byteLength = Number(await sh(`wc -c < ${sq(hex)}`))
+    // gzip shrinks JSON several-fold; hex-encoding the compressed bytes cuts the
+    // number of 4 KB chunk reads. Raw hex remains the fallback when gzip or the
+    // runtime decompressor is unavailable.
+    const header = await sh(hexCaptureCommand(cmd, paths))
+    const { compressed, byteLength } = parseHexHeader(header)
     const out = await readChunksConcurrently(
       byteLength,
-      off => sh(`tail -c +${off} ${sq(hex)} | head -c 3800`),
+      off => sh(`tail -c +${off} ${sq(paths.hex)} | head -c 3800`),
     )
-    return hexToUtf8(out)
+    return compressed ? await gunzipToText(hexToBytes(out)) : hexToUtf8(out)
   } finally {
-    sh(`unlink ${sq(raw)}; unlink ${sq(hex)}`).catch(() => {})
+    sh(`unlink ${sq(paths.raw)}; unlink ${sq(paths.gz)}; unlink ${sq(paths.hex)}`).catch(() => {})
   }
 }
 
@@ -1118,13 +1152,16 @@ const CI_PENDING = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PE
 const CI_PASSING = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
 
 export function ciState(rollup) {
-  const checks = Array.isArray(rollup) ? rollup : []
+  // Two shapes arrive here: `gh pr list` returns an array of check runs, while
+  // GraphQL returns the aggregate StatusCheckRollup object `{ state }`. Reading
+  // only the array form made every Inbox card report "No CI configured".
+  const checks = checkEntries(rollup)
   if (!checks.length) return 'none'
   let pending = false
   for (const c of checks) {
-    const raw = c?.__typename === 'StatusContext'
-      ? c.state
-      : String(c?.status || '').toUpperCase() === 'COMPLETED' ? c.conclusion : c.status
+    // CheckRun: conclusion when completed, status while queued or running.
+    // StatusContext and the GraphQL aggregate object carry `state` instead.
+    const raw = c?.conclusion || c?.state || c?.status
     const s = String(raw || '').toUpperCase()
     if (CI_FAILURES.has(s)) return 'failing'
     if (CI_PENDING.has(s) || !CI_PASSING.has(s)) pending = true
@@ -1616,46 +1653,70 @@ function prKey(item) {
 
 // Every Inbox section reads the same GraphQL shape, so the row renderer is the
 // same wherever the section is declared.
-function useInboxSearch(queryKey, search) {
+// Inbox sections poll slowly (GraphQL search) so a review request or new draft
+// surfaces without the user remounting the pane. Cadence is per query: the team
+// section also fans out one search per team, so "six sections" is not six calls.
+function useInboxSearch(queryKey, search, active = true) {
   return useQuery({
     queryKey: [ID, queryKey, 'v3', search],
     staleTime: 60_000,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
-    queryFn: async () => parseInboxPrs(await shJsonBig(inboxPrsCmd(search)).catch(() => null)),
+    refetchOnWindowFocus: active,
+    queryFn: async () => parseInboxPrs(await shJsonBig(inboxPrsCmd(search))),
   })
 }
 
-function useReviewRequestedPrs() {
-  return useInboxSearch('review-requested-prs', INBOX_SEARCHES.review)
+function useReviewRequestedPrs(active = true) {
+  return useInboxSearch('review-requested-prs', INBOX_SEARCHES.review, active)
 }
 
-function useTeamReviewRequestedPrs() {
+// One failed team search should not discard rows from the teams that answered.
+// Reject only when every search failed, so React Query keeps the cached section.
+export function settledValues(results) {
+  const values = []
+  let firstError
+  for (const result of Array.isArray(results) ? results : []) {
+    if (result.status === 'fulfilled') values.push(result.value)
+    else if (!firstError) firstError = result.reason
+  }
+  if (!values.length && firstError) throw firstError
+  return values
+}
+
+function useTeamReviewRequestedPrs(active = true) {
   return useQuery({
     queryKey: [ID, 'team-review-requested-prs', 'v3'],
     staleTime: 60_000,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
+    refetchOnWindowFocus: active,
     queryFn: async () => {
-      // `user/teams` needs the read:org scope; without it the section stays
-      // empty rather than inventing rows.
-      const teamsRaw = await sh(`${GH} api user/teams --paginate --jq ${sq('[.[].slug]')}`).catch(() => '')
+      // `user/teams` needs the read:org scope. Keep the section empty for that
+      // permanent auth gap, but let transient failures reject so React Query
+      // retains the last good rows instead of replacing them with [].
+      const teamsRaw = await sh(`${GH} api user/teams --paginate --jq ${sq('[.[].slug]')}`).catch(err => {
+        if (/read:org|missing required scopes/i.test(String(err?.message || err))) return ''
+        throw err
+      })
       const teams = parseTeamSlugs(teamsRaw).slice(0, 8)
       if (!teams.length) return []
-      const outputs = await Promise.all(
-        teams.map(team => shJsonBig(inboxPrsCmd(inboxTeamSearch(team))).catch(() => null)),
-      )
+      const outputs = settledValues(await Promise.allSettled(
+        teams.map(team => shJsonBig(inboxPrsCmd(inboxTeamSearch(team)))),
+      ))
       return dedupePrs(outputs.flatMap(parseInboxPrs))
     },
   })
 }
 
-function useDraftPrs() {
-  return useInboxSearch('draft-prs', INBOX_SEARCHES.drafts)
+function useDraftPrs(active = true) {
+  return useInboxSearch('draft-prs', INBOX_SEARCHES.drafts, active)
 }
 
 // One global read of the user's open PRs, carrying the review decision, merge
 // state and check rollup that the three status sections need.
-function useMyAuthoredPrs() {
-  return useInboxSearch('my-authored-prs', INBOX_SEARCHES.mine)
+function useMyAuthoredPrs(active = true) {
+  return useInboxSearch('my-authored-prs', INBOX_SEARCHES.mine, active)
 }
 function useAssignedPrs() {
   return useQuery({
@@ -1687,7 +1748,18 @@ function issueSearchCmd(args) {
   return [GH, 'search', 'issues', ...args].filter(Boolean).join(' ')
 }
 
-const ISSUE_SEARCH_FIELDS = 'number,title,state,author,updatedAt,url,repository'
+// The card renders the author and the label chips, so every section has to ask
+// for exactly the fields the Issues tab asks for. `labels` was missing, which is
+// why All Issues cards rendered no label row at all.
+const ISSUE_SEARCH_FIELDS = 'number,title,state,author,updatedAt,url,repository,labels'
+
+export function assignedIssuesSearchCmd(state) {
+  return issueSearchCmd(['--assignee', '@me', issueSearchStateArg(state), '--limit', '30', '--json', ISSUE_SEARCH_FIELDS])
+}
+
+export function createdIssuesSearchCmd(state) {
+  return issueSearchCmd(['--author', '@me', issueSearchStateArg(state), '--limit', '30', '--json', ISSUE_SEARCH_FIELDS])
+}
 
 // `gh search issues` has no --updated-desc. Newest first is --sort/--order.
 // `--involves @me` keeps the section to issues the user actually touches;
@@ -1704,59 +1776,64 @@ export function mentionedIssuesSearchCmd(state) {
   return issueSearchCmd(['--mentions', '@me', '--archived=false', issueSearchStateArg(state), '--sort', 'updated', '--order', 'desc', '--limit', '5', '--json', ISSUE_SEARCH_FIELDS])
 }
 
-function useCreatedIssues(state) {
-  const flag = issueSearchStateArg(state)
+function useCreatedIssues(state, active = true) {
   return useQuery({
-    queryKey: [ID, 'created-issues', state],
-    queryFn: async () => {
-      const out = await sh(issueSearchCmd(['--author', '@me', flag, '--limit', '30', '--json', 'number,title,state,author,updatedAt,url,repository']))
-      try { const parsed = JSON.parse(out); return Array.isArray(parsed) ? parsed : [] } catch { return [] }
-    },
+    queryKey: [ID, 'created-issues', 'v4', state],
     staleTime: 60_000,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: active,
+    queryFn: async () => {
+      const parsed = await shJsonBig(createdIssuesSearchCmd(state))
+      return Array.isArray(parsed) ? parsed : []
+    },
   })
 }
-function useRecentIssues(state) {
+function useRecentIssues(state, active = true) {
   return useQuery({
-    queryKey: [ID, 'recent-issues', 'v3', state],
+    queryKey: [ID, 'recent-issues', 'v4', state],
     queryFn: async () => {
       // 30 rows with url/author/repository can pass the gateway's 4 KB stdout
       // cap that sh() inherits, which truncates the JSON mid-string.
-      const parsed = await shJsonBig(recentIssuesSearchCmd(state)).catch(() => null)
+      const parsed = await shJsonBig(recentIssuesSearchCmd(state))
       return Array.isArray(parsed) ? parsed : []
     },
     staleTime: 60_000,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
+    refetchOnWindowFocus: active,
   })
 }
 
-function useMentionedIssues(state) {
+function useMentionedIssues(state, active = true) {
   return useQuery({
-    queryKey: [ID, 'mentioned-issues', 'v3', state],
+    queryKey: [ID, 'mentioned-issues', 'v4', state],
     queryFn: async () => {
-      try {
-        const out = await sh(mentionedIssuesSearchCmd(state))
-        try { const parsed = JSON.parse(out); return Array.isArray(parsed) ? parsed : [] } catch { return [] }
-      } catch { return [] }
+      const parsed = await shJsonBig(mentionedIssuesSearchCmd(state))
+      return Array.isArray(parsed) ? parsed : []
     },
     staleTime: 60_000,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
     refetchOnMount: 'always',
+    refetchOnWindowFocus: active,
   })
 }
 function listOf(value) {
   return Array.isArray(value) ? value : []
 }
-function useAssignedIssues(state) {
-  const flag = issueSearchStateArg(state)
+function useAssignedIssues(state, active = true) {
   return useQuery({
-    queryKey: [ID, 'assigned-issues', state],
-    queryFn: async () => {
-      const out = await sh(issueSearchCmd(['--assignee', '@me', flag, '--limit', '30', '--json', 'number,title,state,author,updatedAt,url,repository']))
-      try {
-        const parsed = JSON.parse(out)
-        return Array.isArray(parsed) ? parsed : []
-      } catch { return [] }
-    },
+    queryKey: [ID, 'assigned-issues', 'v4', state],
     staleTime: 60_000,
+    refetchInterval: pollWhileActive(active, SLOW_POLL_MS),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: active,
+    queryFn: async () => {
+      // Same capped-stdout trap as Recent: 30 rows with labels and a repo can
+      // pass 4 KB, and a truncated read parses as nothing.
+      const parsed = await shJsonBig(assignedIssuesSearchCmd(state))
+      return Array.isArray(parsed) ? parsed : []
+    },
   })
 }
 
@@ -1785,7 +1862,7 @@ function PrListRow({ pr, onOpen, onFilter }) {
         ] }),
         jsxs('span', { className: 'mt-1 flex flex-wrap items-center gap-x-1.5 text-[10px] text-(--ui-text-tertiary)', children: [
           pr.author?.login
-            ? jsx('button', { type: 'button', className: 'gh-filter-token', onClick: event => onFilter(event, 'author', pr.author.login), children: `@${pr.author.login}` })
+            ? jsx('button', { type: 'button', className: 'gh-filter-token', onClick: event => onFilter(event, 'author', pr.author.login), children: pr.author.login })
             : null,
           ...(Array.isArray(pr.labels)
             ? pr.labels.map(label => jsx(LabelChip, { label, onClick: event => onFilter(event, 'label', label.name) }, label.name || label.id))
@@ -1802,16 +1879,16 @@ function PrListRow({ pr, onOpen, onFilter }) {
   })
 }
 
-function InboxView({ repo }) {
+function InboxView({ repo, active = true }) {
   const query = useValue($listQuery)
   const [collapsed, toggleSection] = useCollapsedSections()
   const matches = list => filterInboxList(list, query)
 
-  const reviewQ = useReviewRequestedPrs()
-  const teamQ = useTeamReviewRequestedPrs()
-  const draftQ = useDraftPrs()
+  const reviewQ = useReviewRequestedPrs(active)
+  const teamQ = useTeamReviewRequestedPrs(active)
+  const draftQ = useDraftPrs(active)
   // One global read feeds the three status sections.
-  const mineQ = useMyAuthoredPrs()
+  const mineQ = useMyAuthoredPrs(active)
   const mine = listOf(mineQ.data)
 
   const reviewList = matches(listOf(reviewQ.data))
@@ -1826,21 +1903,32 @@ function InboxView({ repo }) {
 
   const openPr = pr => navigateToSessionPr(pr?.repository?.nameWithOwner || repo || '', pr.number)
 
-  const section = (key, icon, title, q, list, emptyText) => jsxs('section', {
-    className: sectionClass,
-    children: [
-      jsx(SectionHeader, { icon, title, count: list.length, collapsed: !!collapsed[key], onToggle: () => toggleSection(key) }),
-      collapsed[key] ? null : list.length
-        ? list.map(pr => jsx(PrListRow, {
-          pr,
-          onFilter: setListFilter,
-          onOpen: () => openPr(pr),
-        }, String(pr.url || `${pr?.repository?.nameWithOwner || ''}#${pr.number}`)))
-        : q.isLoading && !q.data
-          ? jsx('p', { className: subClass + ' px-3', children: 'Loading…' })
-          : jsx('p', { className: subClass + ' px-3 italic', children: emptyText }),
-    ],
-  })
+  const section = (key, icon, title, q, list, emptyText) => {
+    const failed = q.isError
+    const body = list.length
+      ? list.map(pr => jsx(PrListRow, {
+        pr,
+        onFilter: setListFilter,
+        onOpen: () => openPr(pr),
+      }, String(pr.url || `${pr?.repository?.nameWithOwner || ''}#${pr.number}`)))
+      : q.isLoading && !q.data
+        ? jsx('p', { className: subClass + ' px-3', children: 'Loading…' })
+        : failed
+          ? null
+          : jsx('p', { className: subClass + ' px-3 italic', children: emptyText })
+    return jsxs('section', {
+      className: sectionClass,
+      children: [
+        jsx(SectionHeader, { icon, title, count: list.length, collapsed: !!collapsed[key], onToggle: () => toggleSection(key) }),
+        collapsed[key] ? null : jsxs('div', { children: [
+          failed
+            ? jsx('p', { className: subClass + ' px-3 text-(--ui-red)', children: list.length ? `Could not refresh; showing ${list.length} cached.` : 'Could not load.' })
+            : null,
+          body,
+        ] }),
+      ],
+    })
+  }
 
   return jsx(ScrollArea, { className: 'h-full', children: jsx('div', { className: 'gh-list', children: [
     section('inbox-review', 'eye', 'Needs your review', reviewQ, reviewList, 'Nothing is waiting on your review.'),
@@ -1884,14 +1972,47 @@ function SectionHeader({ icon, title, count, collapsed, onToggle, trailing }) {
   })
 }
 
-function AllIssuesView({ repo }) {
+// One card for both issue tabs. The Issues tab and All Issues show the same
+// identifiers in the same order; only the click target differs, because All
+// Issues spans repositories and has to navigate to the issue's own repo.
+function IssueListRow({ issue, onOpen, onFilter }) {
+  const labelSpan = Array.isArray(issue.labels) && issue.labels.length
+    ? jsx('span', { className: 'mt-1 flex flex-wrap gap-1 items-center', children: issue.labels.map(l => jsx(LabelChip, { label: l, onClick: event => onFilter(event, 'label', l.name) }, l.name || l.id)) })
+    : null
+  const authorBtn = issue.author?.login
+    ? jsx('button', { type: 'button', className: 'gh-filter-token', onClick: event => onFilter(event, 'author', issue.author.login), children: issue.author.login })
+    : '—'
+  return jsxs('div', {
+    role: 'button',
+    tabIndex: 0,
+    onClick: onOpen,
+    onKeyDown: event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        onOpen()
+      }
+    },
+    className: 'gh-list-row w-full text-left px-3 py-2.5 flex gap-2.5 items-start',
+    children: [
+      jsx('span', { className: 'mt-0.5', children: jsx(Avatar, { login: issue.author?.login, size: 24 }) }),
+      jsxs('span', { className: 'min-w-0 flex-1', children: [
+        jsx('button', { type: 'button', className: 'gh-row-open block w-full text-left', children: jsx(ItemTitle, { title: issue.title, number: issue.number }) }),
+        labelSpan,
+        jsxs('span', { className: 'text-[10px] text-(--ui-text-tertiary)', children: [authorBtn, ` · ${ago(issue.updatedAt)}`] }),
+      ] }),
+      jsx(Codicon, { name: 'chevron-right', className: 'gh-card-arrow mt-1 shrink-0', 'aria-hidden': true }),
+    ],
+  })
+}
+
+function AllIssuesView({ repo, active = true }) {
   const state = useValue($issueState)
   const query = useValue($listQuery)
   const [collapsed, toggleSection] = useCollapsedSections()
-  const assignedQ = useAssignedIssues(state)
-  const createdQ = useCreatedIssues(state)
-  const recentQ = useRecentIssues(state)
-  const mentionedQ = useMentionedIssues(state)
+  const assignedQ = useAssignedIssues(state, active)
+  const createdQ = useCreatedIssues(state, active)
+  const recentQ = useRecentIssues(state, active)
+  const mentionedQ = useMentionedIssues(state, active)
   const listOf = q => (Array.isArray(q.data) ? q.data : [])
   const allAssigned = listOf(assignedQ)
   const allCreated = listOf(createdQ)
@@ -1905,45 +2026,37 @@ function AllIssuesView({ repo }) {
   const total = new Set([...allAssigned, ...allCreated, ...allRecent, ...allMentioned]
     .map(it => `${it?.repository?.nameWithOwner || repo || ''}#${it?.number ?? ''}`)).size
 
-  const issueRow = it => {
-    const fullRepo = (it.repository && it.repository.nameWithOwner) ? it.repository.nameWithOwner : (repo || '')
-    const labelSpan = Array.isArray(it.labels) && it.labels.length
-      ? jsx('span', { className: 'mt-1 flex flex-wrap gap-1 items-center', children: it.labels.map(l => jsx(LabelChip, { label: l }, l.name || l.id)) })
-      : null
-    return jsxs('button', {
-      type: 'button',
-      key: `${fullRepo}#${it.number}`,
-      onClick: () => navigateToSessionIssue(fullRepo, it.number),
-      className: 'gh-list-row w-full text-left px-3 py-2.5 flex gap-2.5 items-start rounded-md hover:bg-(--ui-bg-quinary) border border-transparent hover:border-(--ui-stroke-secondary) bg-transparent',
-      children: [
-        jsx('span', { className: 'mt-0.5', children: jsx(Avatar, { login: it.author?.login, size: 24 }) }),
-        jsxs('span', { className: 'min-w-0 flex-1', children: [
-          jsx(ItemTitle, { title: it.title, number: it.number }),
-          labelSpan,
-          jsxs('span', { className: 'mt-1 flex flex-wrap items-center gap-x-1.5 text-[10px] text-(--ui-text-tertiary)', children: [
-            it.author?.login ? jsx('span', { className: 'font-medium', children: `@${it.author.login}` }) : null,
-            jsx('span', { className: 'rounded bg-(--ui-bg-editor) px-1.5 py-0.5 font-mono', children: (it.repository && it.repository.name) || (repo ? String(repo).split('/')[1] : '-') }),
-            jsx('span', { className: 'text-(--ui-text-quaternary)', children: '·' }),
-            jsx('span', { children: ago(it.updatedAt) || new Date(it.updatedAt || '').toLocaleDateString() }),
-          ] }),
-        ] }),
-        jsx(Codicon, { name: 'chevron-right', className: 'mt-1 shrink-0 text-(--ui-text-quaternary)', 'aria-hidden': true }),
-      ],
-    })
-  }
+  const openIssue = it => navigateToSessionIssue(
+    (it.repository && it.repository.nameWithOwner) || repo || '',
+    it.number,
+  )
 
   const section = (key, icon, title, q, list, empty) => {
     const isCollapsed = !!collapsed[key]
+    const failed = q.isError
     const body = list.length
-      ? list.map(issueRow)
+      ? list.map(it => jsx(IssueListRow, {
+        issue: it,
+        onFilter: setListFilter,
+        onOpen: () => openIssue(it),
+      }, `${
+        (it.repository && it.repository.nameWithOwner) || repo || ''
+      }#${it.number}`))
       : q.isLoading && !q.data
         ? jsx('p', { className: subClass + ' px-3', children: 'Loading…' })
-        : jsx('p', { className: subClass + ' px-3 italic', children: empty })
+        : failed
+          ? null
+          : jsx('p', { className: subClass + ' px-3 italic', children: empty })
     return jsxs('section', {
       className: 'mb-3',
       children: [
         jsx(SectionHeader, { icon, title, count: list.length, collapsed: isCollapsed, onToggle: () => toggleSection(key) }),
-        isCollapsed ? null : body,
+        isCollapsed ? null : jsxs('div', { children: [
+          failed
+            ? jsx('p', { className: subClass + ' px-3 text-(--ui-red)', children: list.length ? `Could not refresh; showing ${list.length} cached.` : 'Could not load.' })
+            : null,
+          body,
+        ] }),
       ],
     })
   }
@@ -3254,8 +3367,28 @@ function CommentCard({ login, verb, time, timestamp, reviewState, body, permalin
 }
 
 const SAFE_URL = /^https?:\/\//i
-const HTML_COMMENT = /<!--[\s\S]*?-->/g
-const HTML_TAG = /<\/?[a-zA-Z][^>]*>/g
+
+// CodeQL js/incomplete-multi-character-sanitization fires on regexes that
+// remove multi-character sequences, because a later pass can rebuild the
+// sequence. This walks the string instead: a `<` that has a closing `>` ahead
+// drops everything through that `>`, so no tag or comment can survive, and a
+// lone `<` with no `>` after it stays as text. `>` alone is ordinary text and
+// blockquote lines depend on it.
+export function stripHtml(text) {
+  const input = String(text ?? '')
+  let out = ''
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === '<') {
+      const close = input.indexOf('>', i + 1)
+      if (close !== -1) {
+        i = close
+        continue
+      }
+    }
+    out += input[i]
+  }
+  return out
+}
 const INLINE_RE = /(`[^`\n]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~\n]+~~|\*[^*\n]+\*|!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g
 
 const MD_ALERTS = {
@@ -3267,7 +3400,7 @@ const MD_ALERTS = {
 }
 
 function mdInline(text, key) {
-  const s = String(text ?? '').replace(HTML_TAG, '')
+  const s = stripHtml(text)
   const out = []
   let last = 0
   let i = 0
@@ -3309,7 +3442,7 @@ function mdInline(text, key) {
 
 // ponytail: GFM subset (headings, lists, task lists, tables, nested quotes, details, fences, hr, inline). Other raw HTML stripped to text. Full GFM when SDK ships markdown.
 export function mdBlocks(text) {
-  const lines = String(text || '').replace(HTML_COMMENT, '').replace(/\r\n/g, '\n').split('\n')
+  const lines = stripHtml(text).replace(/\r\n/g, '\n').split('\n')
   const blocks = []
   let i = 0
   while (i < lines.length) {
@@ -3651,36 +3784,11 @@ function IssueList({ repo, onOpen, query, active = true }) {
           jsx('span', { className: 'font-normal text-(--ui-text-quaternary)', children: `Showing latest ${allItems.length}` }),
           jsx(Badge, { variant: 'secondary', className: 'ml-auto h-5 min-w-5 justify-center text-[10px]', children: String(items.length) }),
         ] }),
-        (() => {
-          const itemRows = items.map(it => {
-            const labelSpan = Array.isArray(it.labels) && it.labels.length
-              ? jsx('span', { className: 'mt-1 flex flex-wrap gap-1 items-center', children: it.labels.map(l => jsx(LabelChip, { label: l, onClick: event => setListFilter(event, 'label', l.name) }, l.name || l.id)) })
-              : null
-            const authorBtn = it.author?.login
-              ? jsx('button', { type: 'button', className: 'gh-filter-token', onClick: event => setListFilter(event, 'author', it.author?.login), children: `@${it.author.login}` })
-              : '—'
-            return jsxs('div', {
-              onClick: () => onOpen(it.number),
-              className: 'gh-list-row w-full text-left px-3 py-2.5 flex gap-2.5 items-start',
-              children: [
-                jsx('span', { className: 'mt-0.5', children: jsx(Avatar, { login: it.author?.login, size: 24 }) }),
-                jsxs('span', {
-                  className: 'min-w-0 flex-1',
-                  children: [
-                    jsx('button', { type: 'button', className: 'gh-row-open block w-full text-left', children: jsx(ItemTitle, { title: it.title, number: it.number }) }),
-                    labelSpan,
-                    jsxs('span', { className: 'text-[10px] text-(--ui-text-tertiary)', children: [
-                      authorBtn,
-                      ` · ${ago(it.updatedAt)}`,
-                    ] }),
-                  ],
-                }),
-                jsx(Codicon, { name: 'chevron-right', className: 'gh-card-arrow mt-1 shrink-0', 'aria-hidden': true }),
-              ],
-            }, String(it.number))
-          })
-          return itemRows
-        })(),
+        ...items.map(it => jsx(IssueListRow, {
+          issue: it,
+          onFilter: setListFilter,
+          onOpen: () => onOpen(it.number),
+        }, String(it.number))),
         ListMoreFooter({ q, limit, setLimit, allItems }),
       ],
     }),
@@ -4425,9 +4533,9 @@ function GitHubPane() {
         children: tab === 'prs'
           ? jsx(PrList, { repo, query, active: paneVisible, onOpen: n => $selPr.set(n) })
           : tab === 'inbox'
-            ? jsx(InboxView, { repo })
+            ? jsx(InboxView, { repo, active: paneVisible })
             : tab === 'all-issues'
-              ? jsx(AllIssuesView, { repo })
+              ? jsx(AllIssuesView, { repo, active: paneVisible })
               : jsx(IssueList, { repo, query, active: paneVisible, onOpen: n => $selIssue.set(n) }),
       }),
     ],
